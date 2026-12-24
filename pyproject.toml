@@ -1,0 +1,50 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "opsiq"
+version = "0.0.0"
+description = "Kubernetes deployment intelligence"
+requires-python = ">=3.10"
+# The upper bound is deliberate: see docs/sdk-compatibility.md
+dependencies = ["click>=8.1", "kubernetes_asyncio>=37,<38", "pyyaml>=6"]
+# No licence is declared: licensing has not been decided.
+classifiers = ["Private :: Do Not Upload"]
+
+[project.scripts]
+opsiq = "opsiq.cli.main:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "hypothesis>=6",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "types-pyyaml>=6.0.12.20261223",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/opsiq"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "."]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+src = ["src", "tests"]
+extend-exclude = ["docs", "phase0"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "S"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S105", "S106", "S108", "S311", "S603", "S606", "S607"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+files = ["src"]

@@ -1,0 +1,7 @@
+# mode: healthy | dbauth | crash | late-crash
+mode: healthy
+image: busybox:1.36
+replicas: 1
+initFail: false
+sidecar: false
+revisionNote: v1

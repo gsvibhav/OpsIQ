@@ -1,0 +1,4 @@
+apiVersion: v2
+name: synthapp
+version: 0.1.0
+description: Synthetic failure-scenario app for OpsIQ Phase 0
