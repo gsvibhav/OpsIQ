@@ -1,0 +1,18 @@
+{{- if .Values.hookFail }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-premigrate
+  annotations:
+    "helm.sh/hook": pre-install,pre-upgrade
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-failed
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: hook
+        image: busybox:1.36
+        command: ["sh","-c","echo 'ERROR HookError: synthetic pre-upgrade migration failed'; exit 1"]
+{{- end }}

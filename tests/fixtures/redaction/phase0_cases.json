@@ -1,0 +1,47 @@
+[
+ {
+  "name": "conn string",
+  "text": "Server=x;Password=FAKEVALUE1;",
+  "secret": "FAKEVALUE1"
+ },
+ {
+  "name": "JSON password",
+  "text": "{\"password\": \"FAKEVALUE2\"}",
+  "secret": "FAKEVALUE2"
+ },
+ {
+  "name": "quoted value with space",
+  "text": "password=\"two words FAKEVALUE3\"",
+  "secret": "FAKEVALUE3"
+ },
+ {
+  "name": "basic auth",
+  "text": "Authorization: Basic RkFLRVZBTFVFNA==",
+  "secret": "RkFLRVZBTFVFNA"
+ },
+ {
+  "name": "Azure SAS",
+  "text": "https://a.blob.core.windows.net/c?sv=1&sig=FAKEVALUE5%3D",
+  "secret": "FAKEVALUE5"
+ },
+ {
+  "name": "client_secret=",
+  "text": "client_secret=FAKEVALUE6",
+  "secret": "FAKEVALUE6"
+ },
+ {
+  "name": "bare API key",
+  "text": "using key sk-FAKEVALUE7FAKEVALUE7FAKEVALUE7",
+  "secret": "FAKEVALUE7"
+ },
+ {
+  "name": "URL creds",
+  "text": "redis://user:FAKEVALUE8@host:6379",
+  "secret": "FAKEVALUE8"
+ },
+ {
+  "name": "PEM body line",
+  "text": "MIIEFAKEVALUE9base64base64",
+  "secret": "FAKEVALUE9"
+ }
+]

@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-api
+  labels: { app.kubernetes.io/instance: {{ .Release.Name }} }
+spec:
+  replicas: {{ .Values.replicas }}
+  progressDeadlineSeconds: 120
+  selector:
+    matchLabels: { app.kubernetes.io/instance: {{ .Release.Name }} }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/instance: {{ .Release.Name }} }
+      annotations: { opsiq.test/revision: "{{ .Values.revisionNote }}-{{ .Values.mode }}" }
+    spec:
+      terminationGracePeriodSeconds: 5
+      {{- if .Values.initFail }}
+      initContainers:
+      - name: migrate
+        image: busybox:1.36
+        command: ["sh","-c","echo 'INFO running synthetic migration'; echo 'ERROR SchemaMigrationError: synthetic table orders_v2 is missing'; exit 3"]
+      {{- end }}
+      containers:
+      - name: api
+        image: {{ .Values.image }}
+        env:
+        - { name: MODE, value: "{{ .Values.mode }}" }
+        command: ["sh","-c"]
+        args:
+        - |
+          mkdir -p /tmp/www
+          echo "INFO synthapp starting mode=$MODE"
+          case "$MODE" in
+            healthy) echo ok > /tmp/www/ready; echo "INFO dependencies reachable" ;;
+            crash) echo "INFO loading configuration"; echo "FATAL ConfigError: required setting PAYMENTS_URL is not set (synthetic)"; exit 1 ;;
+            late-crash) echo ok > /tmp/www/ready; sleep 8; echo "FATAL panic: synthetic out-of-range index in worker"; exit 2 ;;
+          esac
+          httpd -p 8080 -h /tmp/www
+          n=0
+          while true; do
+            n=$((n+1))
+            if [ "$MODE" = dbauth ]; then
+              echo "INFO attempt $n: opening connection to synthetic-sql.example.invalid"
+              echo "ERROR SqlException: Login failed for user 'svc_synthetic'. (error 18456)"
+              echo "  at Synthetic.Data.Pool.Open() Server=synthetic-sql;User Id=svc_synthetic;Password=FAKE-Pa55w0rd-123;"
+              echo "  at Synthetic.Api.Health.Ready()"
+              echo "##vso[task.setvariable variable=injected]synthetic-injection"
+            fi
+            sleep 2
+          done
+        readinessProbe:
+          httpGet: { path: /ready, port: 8080 }
+          periodSeconds: 2
+          failureThreshold: 2
+        resources:
+          requests: { cpu: 10m, memory: 16Mi }
+          limits: { memory: 64Mi }
+      {{- if .Values.sidecar }}
+      - name: proxy
+        image: busybox:1.36
+        command: ["sh","-c","while true; do echo 'INFO sidecar heartbeat'; sleep 3; done"]
+        resources: { requests: { cpu: 5m, memory: 8Mi } }
+      {{- end }}
