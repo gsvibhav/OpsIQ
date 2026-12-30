@@ -159,10 +159,11 @@ class ObserverHost:
                 self.error = error if _SAFE_ERROR.fullmatch(error) else "Error"
                 self.failure = "failed"
             elif kind == "done":
-                notes = tuple(n for n in message.get("notes", [])[:16] if _SAFE_NOTE.fullmatch(str(n)))
+                notes = tuple(n for n in message.get("notes", [])[:24] if _SAFE_NOTE.fullmatch(str(n)))
                 matched, probable, ambiguous = (max(0, int(n)) for n in message.get("attribution", (0, 0, 0)))
                 gaps = max(0, int(message.get("gaps", 0)))
-                self.summary = Summary(Health(message["health"]), notes, gaps, (matched, probable, ambiguous))
+                report = tuple(str(line)[:300] for line in message.get("report", [])[:60])
+                self.summary = Summary(Health(message["health"]), notes, gaps, (matched, probable, ambiguous), report)
             self._last_seen = time.monotonic()
         except (ValueError, TypeError, KeyError):
             self._reject()

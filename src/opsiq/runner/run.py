@@ -45,6 +45,7 @@ _NOTES = {
     "manifests_unreadable": "some manifests could not be read",
     "manifests_not_rereadable": "a manifest source can only be read once and was left to the command",
     "manifests_too_large": "the manifests exceed the inspection limit",
+    "manifests_too_complex": "some YAML was too complex to inspect safely and was not analysed",
     "manifest_selector": "the command's label selector is too complex to apply to the manifests",
     "no_workloads": "no workload could be identified, so no application evidence was collected",
     "preflight_skipped": "rendering was skipped; attribution is less certain",
@@ -54,7 +55,7 @@ _NOTES = {
     "namespace_limit": "only the first five namespaces were observed",
     "ambiguous_attribution": "some workloads are ambiguous: they are possible causes, not confirmed ones",
     "nothing_attributed": "no observed workload could be attributed to this command",
-    "health_not_evaluated": "workload health is not evaluated yet",
+    "report_failed": "no report could be produced; the evidence is in the run directory",
     "output_unavailable": "the output directory could not be used; nothing was recorded",
     "output_degraded": "some evidence could not be written",
     "auth_failed": "cluster authentication failed; evidence is incomplete",
@@ -62,6 +63,8 @@ _NOTES = {
     "forbidden": "the cluster refused some reads (RBAC); evidence is incomplete",
     "memory_limit": "observer memory limit reached; log collection stopped early",
     "log_gaps": "logs have gaps and must not be treated as complete",
+    "log_time_unverified": "for pods already running, which lines date from this command could not be verified",
+    "logs_not_collected": "application logs were not collected, as requested",
     "log_availability_unknown": "for some running containers it is unknown whether they wrote any log lines",
     "still_running": "containers were still running when observation ended; their later logs are not included",
     "observation_gaps": "observation was interrupted or partial",
@@ -93,6 +96,8 @@ class Options:
     timings: Timings = field(default_factory=Timings)
     preflight: bool = True
     preflight_remote: bool = False
+    include_logs: bool = True
+    show_excerpts: bool = False
 
 
 @dataclass(frozen=True)
@@ -158,7 +163,8 @@ def _start_observer(argv: Sequence[str], options: Options, started: float, signa
             ObservationSpec(
                 tuple(argv), options.facts_only, options.observe_timeout, options.namespaces, options.selector,
                 options.kubeconfig, options.context, options.output_dir, _stdin_manifest(argv),
-                options.preflight, options.preflight_remote,
+                options.preflight, options.preflight_remote, options.include_logs,
+                options.show_excerpts,
             ),
             deadline,
         )
@@ -233,6 +239,8 @@ def _finish(host: ObserverHost, code: int, options: Options, signals: Signals) -
             say(f"workloads attributed: {matched} matched, {probable} probable, {ambiguous} ambiguous")
         for note in host.summary.notes:
             say(_NOTES.get(note, note))
+        for line in host.summary.report:
+            say(str(sanitize_text(line) or "(line withheld)"))
         return host.summary
     say({
         "failed": f"observer failed ({host.error}); no diagnostics",

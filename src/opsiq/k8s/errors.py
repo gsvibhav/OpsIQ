@@ -43,6 +43,12 @@ class ApiError(Exception):
         return cls(category, status, wait)
 
 
+# A restarting API server can refuse with 403 before it has loaded its permission
+# rules, and a restarting kubelet can answer 404 for a pod it runs. A refusal of
+# something that already worked is therefore retried this often.
+FORBIDDEN_RETRIES = 6
+
+
 def backoff(failures: int, retry_after: float | None = None, ceiling: float = 10.0) -> float:
     delay = min(ceiling, 0.5 * 2.0 ** min(failures, 8)) * random.uniform(0.8, 1.2)  # noqa: S311
     return max(delay, retry_after or 0.0)

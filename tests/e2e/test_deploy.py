@@ -20,10 +20,13 @@ HELMS = {"helm3": (HELM3, "--atomic"), "helm4": (HELM4, "--rollback-on-failure")
 REPEATS = int(os.environ.get("OPSIQ_REPEATS", "20"))
 
 
-def observe(output, run, *, options=(), env=None, stdin=None, cwd=None, timeout=300):
+def observe(output, run, *, options=(), env=None, stdin=None, cwd=None, timeout=300, logs=True):
     """``opsiq observe`` with no scope given: everything comes from the command."""
     code = "from opsiq.cli.main import main; main()"
-    argv = [sys.executable, "-c", code, "observe", "--output-dir", str(output), *options, "--", *run]
+    off = [] if logs else ["--no-logs"]
+    argv = [sys.executable, "-c", code, "observe", "--output-dir", str(output), *off, *cluster.identity(options),
+            "--", *run]
+    cluster.note_identity(cluster.who(argv))
     began = time.monotonic()
     result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout,
                             env={**cluster.environment(), **(env or {})}, stdin=stdin,
@@ -114,6 +117,12 @@ def test_rollback_on_failure_keeps_the_evidence(namespace, output, version):
     assert "none is a confirmed root cause" in result.stderr
     assert b"FAKE-Pa55w0rd" not in found.everything()
     assert "##vso[" not in result.stderr
+    # kept in the private files, not printed into what may be a CI job log
+    for name in ("report.md", "report.json"):
+        assert "SqlException" in (found.path / name).read_text()
+        assert (found.path / name).stat().st_mode & 0o777 == 0o600
+    assert found.path.stat().st_mode & 0o777 == 0o700
+    assert "SqlException" not in result.stderr and "see report.md" in result.stderr
 
 
 def test_hook_is_attributed_and_its_log_kept(namespace, output):
@@ -236,6 +245,7 @@ def test_directory(namespace, output, recursive):
     assert set(workloads(found)) == ({"top", "low"} if recursive else {"top"}), attributed(found)
 
 
+@pytest.mark.missing_permission  # the Role is not granted in "default", where -k first looks
 def test_kustomize(namespace, output):
     folder = output.parent / "k"
     write(folder / "d.yaml", simple("ignored", "web", "kustomized"))
@@ -245,6 +255,10 @@ def test_kustomize(namespace, output):
     found = cluster.Evidence(output)
     assert workloads(found)["qa-web"][0] == "matched", attributed(found)
     assert "kustomized" in found.text()
+    refused = {g["resource"]["namespace"] for g in found.gaps("Forbidden")}
+    assert refused == ({"default"} if cluster.READONLY else set()), found.manifest["gaps"]
+    assert "(RBAC)" not in result.stderr
+    assert json.loads((found.path / "report.json").read_text())["health"] == "healthy", result.stderr
 
 
 def test_standard_input_from_a_file_is_inspected_and_still_reaches_kubectl(namespace, output):
@@ -286,7 +300,8 @@ def test_unchanged_reapply_and_update(namespace, output):
     assert result.returncode == 0 and "unchanged" in result.stdout, result.stderr
     found = cluster.Evidence(output)
     assert workloads(found)["web"] == ("probable", "Unchanged"), attributed(found)
-    assert "version one" in found.text()
+    # written before this run, by a pod that was already there: not part of it
+    assert "version one" not in found.text() and found.gaps("OutsideTimeWindow")
 
     write(output.parent / "d.yaml", simple(namespace, "web", "version two"))
     second = output.parent / "second"
@@ -362,6 +377,8 @@ def test_several_namespaces_and_a_conflicting_override(namespace, output):
     other = f"{namespace}-b"
     cluster.kubectl("create", "namespace", other)
     try:
+        if cluster.READONLY:
+            cluster.grant(other, namespace)
         path = write(output.parent / "d.yaml", simple(namespace, "a", "in a"), simple(other, "b", "in b"))
         result = observe(output, kubectl("apply", "-f", path))
         assert result.returncode == 0, result.stderr

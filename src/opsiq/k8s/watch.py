@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 from .client import Api
-from .errors import ApiError, Category, backoff
+from .errors import FORBIDDEN_RETRIES, ApiError, Category, backoff
 
 PAGE = 200
 MAX_PAGE_BYTES = 32 * 1024 * 1024
@@ -91,13 +91,13 @@ class Watcher:
 
     async def run(self) -> None:
         version: str | None = None
-        failures = 0
+        failures = denials = 0
         while True:
             try:
                 if version is None:
                     version = await self._relist()
                     self._resumed()
-                    failures = 0
+                    failures = denials = 0
                 started = time.monotonic()
                 response = await self.api.open(
                     self.call,
@@ -110,7 +110,7 @@ class Watcher:
                     **self.params,
                 )
                 self._resumed()
-                failures = 0
+                failures = denials = 0
                 try:
                     async for line in lines(response):
                         if line is None:
@@ -135,6 +135,9 @@ class Watcher:
                 self.on_gap("watch", error.category.value, self.kind, self.namespace,
                             started=self.now(), ended=self.now())
                 continue
+            if error.category is Category.FORBIDDEN and not self._first and denials < FORBIDDEN_RETRIES:
+                denials += 1
+                error = ApiError(Category.CONNECTION)  # listed before: probably not a lasting refusal
             if error.category in (Category.FORBIDDEN, Category.NOT_FOUND):
                 self._give_up(error.category, error.category.value)
                 return

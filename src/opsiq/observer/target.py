@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from ..adapters.detect import Command
+from ..security import yamlsafe
 
 
 class TargetError(Exception):
@@ -63,7 +64,7 @@ def read_view(kubeconfig: str | None, context: str | None, cluster: str | None =
             if not os.path.isfile(path):
                 continue
             with open(path, "rb") as handle:
-                document = yaml.safe_load(handle.read(4 * 1024 * 1024)) or {}
+                document = yamlsafe.load(handle.read(4 * 1024 * 1024)) or {}
             current = current or document.get("current-context")
             for item in document.get("contexts") or []:
                 contexts.setdefault(item["name"], item.get("context") or {})

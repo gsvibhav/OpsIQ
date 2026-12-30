@@ -6,6 +6,7 @@ import functools
 import pytest
 
 from opsiq.k8s import logs as logs_module
+from opsiq.k8s import watch as watch_module
 from opsiq.observer import kube
 from opsiq.observer.protocol import ObservationSpec
 
@@ -18,13 +19,15 @@ def short_settle(monkeypatch):
     monkeypatch.setattr(kube, "SETTLE", 0.3)
 
 
-def run(tmp_path, setup, *, during=1.0, facts_only=False, user=None, budget=10.0, code=1):
+def run(tmp_path, setup, *, during=1.0, facts_only=False, user=None, budget=10.0, code=1, include_logs=True,
+        show_excerpts=False):
     async def main():
         async with FakeApi() as api:
             setup(api)
             observation = kube.create()
             spec = ObservationSpec(("x",), facts_only, 5.0, ("ns",), "app=x", api.kubeconfig(tmp_path, user), None,
-                                   str(tmp_path / "out"))
+                                   str(tmp_path / "out"),
+                                   include_logs=include_logs, show_excerpts=show_excerpts)
             await observation.start(spec)
             await asyncio.sleep(during)
             await observation.command_finished(code)
@@ -42,7 +45,8 @@ def run(tmp_path, setup, *, during=1.0, facts_only=False, user=None, budget=10.0
 
 
 def lines(*texts, start=1):
-    return [f"{stamp(start + i)} {text}\n" for i, text in enumerate(texts)]
+    """Lines written during the run: stamped a little ahead, so that they follow its start."""
+    return [f"{stamp(start + i, ahead=30)} {text}\n" for i, text in enumerate(texts)]
 
 
 def test_single_401_reloads_credentials_and_recovers(tmp_path):
@@ -75,6 +79,47 @@ def test_403_is_not_retried(tmp_path):
     assert api.count("jobs") == 1 and api.count("log") == 1
     assert "forbidden" in summary.notes
     assert {g["source"] for g in found.gaps("Forbidden")} == {"watch", "logs"}
+
+
+def test_a_brief_403_after_access_worked_is_retried(tmp_path):
+    """A restarting API server refuses everything until its permission rules are loaded."""
+    def setup(api):
+        api.objects["pods"] = [pod("a")]
+        api.failures["pods"] = [None, (403, {}), (403, {})]  # the list works, then the watch is refused twice
+        api.failures["log"] = [None, (403, {})]
+        api.logs[("a", "app")] = [(lines("INFO one"), "drop"), (lines("INFO one", "INFO two"), "hang")]
+
+    _, summary, found = run(tmp_path, setup, during=6.0)
+    assert "INFO two" in found.text()
+    assert not found.gaps("Forbidden") and "forbidden" not in summary.notes
+    assert {g["source"] for g in found.gaps("ConnectionLost") if g["ended"]} == {"watch", "logs"}
+
+
+def test_a_brief_404_for_a_log_that_was_being_read_is_retried(tmp_path):
+    """A restarting kubelet does not yet know its pods."""
+    def setup(api):
+        api.objects["pods"] = [pod("a")]
+        api.failures["log"] = [None, (404, {}), (404, {})]
+        api.logs[("a", "app")] = [(lines("INFO one"), "drop"), (lines("INFO one", "INFO two"), "hang")]
+
+    _, _, found = run(tmp_path, setup, during=9.5)  # the three delays add up to about 7 s
+    assert "INFO two" in found.text() and not found.gaps("NotFound")
+
+
+def test_permission_withdrawn_during_a_run_is_bounded_and_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(watch_module, "FORBIDDEN_RETRIES", 1)
+    monkeypatch.setattr(logs_module, "FORBIDDEN_RETRIES", 1)
+
+    def setup(api):
+        api.objects["pods"] = [pod("a")]
+        api.failures["pods"] = [None] + [(403, {})] * 100
+        api.failures["log"] = [None] + [(403, {})] * 100
+        api.logs[("a", "app")] = [(lines("INFO one"), "drop")]
+
+    api, summary, found = run(tmp_path, setup, during=6.0)
+    assert api.count("log") == 3 and api.count("pods") <= 4
+    assert {g["source"] for g in found.gaps("Forbidden")} == {"watch", "logs"}
+    assert "forbidden" in summary.notes
 
 
 def test_429_honours_retry_after(tmp_path):
@@ -209,7 +254,20 @@ def test_150_containers_stay_within_the_stream_budget(tmp_path):
     assert api.count("pods", watch="True") >= 1
 
 
-def test_oversized_and_flooding_input_is_bounded(tmp_path):
+def test_flooding_input_is_bounded(tmp_path):
+    flood = "".join(f"{stamp(i, ahead=30)} INFO line {i} " + "x" * 200 + "\n" for i in range(20000))
+
+    def setup(api):
+        api.objects["pods"] = [pod("a")]
+        api.logs[("a", "app")] = [([flood], "hang")]
+
+    _, _, found = run(tmp_path, setup, during=8.0)
+    kept = found.logs[("a", "app", 0, False)]
+    assert len(kept) <= 2000 and "line 0 " in kept[0] and "line 19999 " in "".join(kept[-600:])
+    assert found.gaps("OldLinesDiscarded") and len(found.everything()) < 1_500_000
+
+
+def test_an_oversized_line_in_a_flood(tmp_path):
     flood = "".join(f"{stamp(i)} INFO line {i} " + "x" * 200 + "\n" for i in range(20000))
     huge = f"{stamp(1)} " + "y" * 300_000 + "\n"
 
@@ -218,9 +276,8 @@ def test_oversized_and_flooding_input_is_bounded(tmp_path):
         api.logs[("a", "app")] = [([huge, flood], "hang")]
 
     _, _, found = run(tmp_path, setup, during=8.0)
-    kept = found.logs[("a", "app", 0, False)]
-    assert len(kept) <= 2000 and "line 0 " in kept[0] and "line 19999 " in "".join(kept[-600:])
-    assert found.gaps("OversizedLines") and found.gaps("OldLinesDiscarded")
+    # everything after the oversized line is withheld: it could have opened a secret
+    assert not found.logs and found.gaps("ContextLost")[0]["count"] == 20000 and found.gaps("OversizedLines")
     assert len(found.everything()) < 1_500_000
 
 
@@ -266,7 +323,7 @@ def test_silence_is_told_apart_from_failure_and_from_not_knowing(tmp_path, monke
     assert "INFO after reopening" in found.text() and "only the node had this" in found.text()
     assert api.count("log", pod="quiet", follow="True") == 2  # reopened once, never more
     named = {g["resource"]["name"]: (g["reason"], g["status"]) for g in found.gaps(source="logs")
-             if g["reason"] != "ObservationEnded"}
+             if g["reason"] not in ("ObservationEnded", "TimeBoundaryUnverified")}
     assert named == {"stalled": ("StreamDeliveredNothing", "interrupted"),
                      "unsure": ("LogAvailabilityUnknown", "unknown")}
     assert "log_availability_unknown" in summary.notes and "log_gaps" in summary.notes

@@ -1,4 +1,4 @@
-"""Evidence schema 1.0.
+"""Evidence schema 1.1.
 
 There are no free-form dictionaries: a field must be listed here to be stored, so
 Secret, ConfigMap and environment values have nowhere to go. Free text must be
@@ -14,7 +14,7 @@ from typing import Any
 
 from ..security import SafeText, has_token_format
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
 
 _IDENTIFIER = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,251}[A-Za-z0-9])?")
 _CODE = re.compile(r"[A-Za-z][A-Za-z0-9]{0,63}")
@@ -93,12 +93,14 @@ class LogLine:
     text: SafeText
     at: str | None = None
     previous: bool = False
+    time_verified: bool = False  # known to be from the observation period, not merely stamped so
 
     def __post_init__(self) -> None:
         _is("LogLine", "container", self.container, ContainerRef)
         _is("LogLine", "text", self.text, SafeText)
         _text("LogLine", "at", self.at, _TIME, optional=True)
         _is("LogLine", "previous", self.previous, bool)
+        _is("LogLine", "time_verified", self.time_verified, bool)
 
 
 @dataclass(frozen=True)
@@ -274,6 +276,32 @@ class Attribution:
             raise ValueError("Attribution.causal cannot be matched")
 
 
+@dataclass(frozen=True)
+class WorkloadHealth:
+    """Health of one attributed workload when observation ended.
+
+    ``attempted`` is the revision this run asked for; ``current`` is what the
+    workload runs now. They differ after a rollback.
+    """
+
+    resource: ResourceRef
+    at: str
+    attempted: str  # healthy, unhealthy or unknown
+    attempted_reason: str
+    current: str
+    current_reason: str
+    rolled_back: bool
+    confidence: Confidence
+
+    def __post_init__(self) -> None:
+        _is("WorkloadHealth", "resource", self.resource, ResourceRef)
+        _text("WorkloadHealth", "at", self.at, _TIME)
+        for name in ("attempted", "attempted_reason", "current", "current_reason"):
+            _text("WorkloadHealth", name, getattr(self, name), _CODE)
+        _is("WorkloadHealth", "rolled_back", self.rolled_back, bool)
+        _is("WorkloadHealth", "confidence", self.confidence, Confidence)
+
+
 def to_dict(value: Any) -> Any:
     if isinstance(value, SafeText):
         return str(value)
@@ -287,4 +315,4 @@ def to_dict(value: Any) -> Any:
 
 
 _MODELS = (ResourceRef, ContainerRef, LogLine, StateTransition, KubeEvent, Gap, Condition, WorkloadStatus,
-           ResourceChange, DeploymentIntent, Attribution)
+           ResourceChange, DeploymentIntent, Attribution, WorkloadHealth)

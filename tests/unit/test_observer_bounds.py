@@ -30,6 +30,26 @@ def test_hard_limit_ends_the_process():
     assert watchdog(1, 2).returncode == 70
 
 
+def test_watchdog_acts_on_real_allocations():
+    """Memory the process actually touches, not thresholds set below what it already uses."""
+    code = f"""
+import os, sys, time
+sys.path.insert(0, {SRC!r})
+from opsiq.observer.memory import resident_bytes, watch_memory
+start = resident_bytes()
+watch_memory(lambda: print("soft", flush=True), soft=start + (64 << 20), hard=start + (192 << 20), interval=0.01)
+held = []
+for step in range(40):
+    held.append(os.urandom(8 << 20))  # incompressible: macOS would otherwise compress it out of the resident size
+    print(step, flush=True)
+    time.sleep(0.2)  # twenty checks per step, so a busy machine cannot make the watchdog miss several
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    printed = result.stdout.split()
+    assert result.returncode == 70 and "soft" in printed, result.stderr
+    assert 6 <= printed.index("soft") <= 12 and int(printed[-1]) <= 27, printed
+
+
 def test_status_codes_are_classified():
     expected = {401: Category.UNAUTHORIZED, 403: Category.FORBIDDEN, 404: Category.NOT_FOUND,
                 410: Category.EXPIRED, 429: Category.THROTTLED, 500: Category.SERVER, 400: Category.REJECTED}

@@ -29,6 +29,8 @@ class ObservationSpec:
     stdin_manifest: str | None = None  # a copy read without moving the command's file offset
     preflight: bool = True
     preflight_remote: bool = False
+    include_logs: bool = True
+    show_excerpts: bool = False  # application text in the terminal summary
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,7 @@ class Summary:
     notes: tuple[str, ...] = ()  # fixed codes, never free text
     gaps: int = 0
     attribution: tuple[int, int, int] = (0, 0, 0)  # matched, probable, ambiguous workloads
+    report: tuple[str, ...] = ()  # short terminal report, already sanitised
 
 
 class Observation(Protocol):

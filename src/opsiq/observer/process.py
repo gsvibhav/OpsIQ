@@ -42,10 +42,20 @@ def _read_control(control: int, loop: asyncio.AbstractEventLoop, queue: asyncio.
         os.killpg(os.getpgrp(), signal.SIGKILL)  # we lead our own session
 
 
+def _bounded(lines: tuple[str, ...]) -> list[str]:
+    """Keep the final message well inside the protocol's line limit."""
+    return [line[:300] for line in lines[:60]]
+
+
 async def _serve(backend: str, control: int, status: int) -> None:
     def send(**message: Any) -> None:
+        view, give_up = memoryview(encode(message)), time.monotonic() + 1.0
         with contextlib.suppress(OSError):
-            os.write(status, encode(message))
+            while view and time.monotonic() < give_up:
+                try:
+                    view = view[os.write(status, view) :]  # a long message may go in pieces
+                except BlockingIOError:
+                    time.sleep(0.01)
 
     async def heartbeat() -> None:
         while True:
@@ -69,8 +79,8 @@ async def _serve(backend: str, control: int, status: int) -> None:
                 await observation.command_finished(int(message["code"]))
             elif message["type"] == "finish":
                 summary = await observation.finish(float(message["budget"]))
-                send(type="done", health=summary.health.value, notes=list(summary.notes)[:16], gaps=summary.gaps,
-                     attribution=list(summary.attribution))
+                send(type="done", health=summary.health.value, notes=list(summary.notes)[:24], gaps=summary.gaps,
+                     attribution=list(summary.attribution), report=_bounded(summary.report))
                 return
     except Exception as exc:  # noqa: BLE001 - report the type only, never the message
         send(type="failed", error=str(describe_exception(exc)))

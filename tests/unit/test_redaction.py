@@ -82,11 +82,11 @@ def test_interrupted_stream_discards_the_partial_line():
     assert stream.finish(interrupted=True) == []
 
 
-def test_oversized_line_is_dropped_whole_and_stream_recovers():
+def test_oversized_line_is_dropped_whole_and_nothing_after_it_is_kept():
     stream = StreamSanitizer()
     huge = b"x" * 70_000 + b" password=" + C.encode()
-    out = stream.feed(huge[:40_000]) + stream.feed(huge[40_000:] + b"\nnext\n")
-    assert [str(s) for s in out] == ["next"] and stream.oversized == 1
+    out = stream.feed(huge[:40_000]) + stream.feed(huge[40_000:] + b"\none\ntwo\nthree\nnext\n")
+    assert out == [] and stream.oversized == 1 and stream.quarantined == 4
 
 
 def test_redaction_failure_quarantines_the_stream(monkeypatch, capsys):

@@ -130,13 +130,19 @@ BENIGN_SEQUENCES: list[list[str]] = [
 ]
 
 # KNOWN MISSES. These leak today; tests assert it so the documentation stays true.
+SINGLE_LINE += [
+    ("prose-quoted", f"the password is '{C}prose'", C),
+    ("prose-quoted", f'API key was: "{C} two words"', "two words"),
+    ("url-encoded", f"GET /login?user=a&password%3D{C}enc%26x=1", C),
+]
+BENIGN += ["the password is 'expired'", 'token is "missing" from the request', "secret was not found"]
+
 KNOWN_MISSES: list[str] = [
     f"password is {C}",
     f"the value was {C}",
     f"mysql -u root -p{C}",
     f"password    {C}",
     f"key={C}",
-    f"password%3D{C}",
     f"system/{C}@db:1521",
     f"Password: first {C}",
 ]

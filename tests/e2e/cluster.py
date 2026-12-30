@@ -10,10 +10,15 @@ import sys
 import time
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).parents[2]
 CONTEXT = "opsiq-dev"
 LABEL = "app.kubernetes.io/instance"
 IMAGE = "busybox:1.36"
+ROLE_FILE = ROOT / "deploy/rbac/observer-role.yaml"
+READONLY = os.environ.get("OPSIQ_E2E_READONLY") == "1"
+observer: Path | None = None  # with OPSIQ_E2E_READONLY, the kubeconfig every observer in a test reads with
 
 
 def kubectl(*args, stdin=None, check=True, timeout=120):
@@ -53,24 +58,37 @@ def token(namespace, account, duration="1h"):
     return kubectl("-n", namespace, "create", "token", account, f"--duration={duration}").strip()
 
 
-def account(namespace, name="observer", skip=()):
-    """A ServiceAccount holding only the shipped read-only rules (minus ``skip`` resources)."""
-    rules = [
-        ([""], ["pods", "pods/log", "events"]),
-        (["apps"], ["deployments", "replicasets", "statefulsets", "daemonsets"]),
-        (["batch"], ["jobs"]),
-    ]
+def role_rules():
+    """The rules of the shipped Role, read from the file users apply."""
+    documents = yaml.safe_load_all(ROLE_FILE.read_text())
+    return next(d for d in documents if d["kind"] == "Role")["rules"]
+
+
+def grant(namespace, account_namespace, name="observer", skip=()):
+    """Bind the shipped rules (minus ``skip`` resources) in ``namespace`` to the observer account."""
+    rules = [{**rule, "resources": [r for r in rule["resources"] if r not in skip]} for rule in role_rules()]
     apply(
-        {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": name, "namespace": namespace}},
         {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
-         "metadata": {"name": name, "namespace": namespace},
-         "rules": [{"apiGroups": g, "resources": [r for r in res if r not in skip], "verbs": ["get", "list", "watch"]}
-                   for g, res in rules if any(r not in skip for r in res)]},
+         "metadata": {"name": name, "namespace": namespace}, "rules": [r for r in rules if r["resources"]]},
         {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
          "metadata": {"name": name, "namespace": namespace},
-         "subjects": [{"kind": "ServiceAccount", "name": name, "namespace": namespace}],
+         "subjects": [{"kind": "ServiceAccount", "name": name, "namespace": account_namespace}],
          "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name}},
     )
+
+
+def account(namespace, name="observer", skip=()):
+    """A ServiceAccount holding only the shipped read-only rules (minus ``skip`` resources)."""
+    apply({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": name, "namespace": namespace}})
+    grant(namespace, namespace, name, skip)
+
+
+def read_only(namespace, folder, skip=()):
+    """A kubeconfig (context ``test``) for a new observer account limited to the shipped Role."""
+    account(namespace, skip=skip)
+    private = Path(folder) / "observer-identity"
+    private.mkdir(parents=True, exist_ok=True)
+    return kubeconfig_for(private, {"token": token(namespace, "observer")})
 
 
 def kubeconfig_for(folder, user):
@@ -155,12 +173,57 @@ class Evidence:
         return b"".join(p.read_bytes() for p in self.path.rglob("*") if p.is_file())
 
 
-def command(namespace, output, run, *, options=(), selector=f"{LABEL}=app", kubeconfig=None):
+def command(namespace, output, run, *, options=(), selector=f"{LABEL}=app", kubeconfig=None, logs=True):
     """Argument vector of ``opsiq observe`` around ``run``."""
     scope = ["-n", namespace, "-l", selector, "--output-dir", str(output)]
+    kubeconfig = kubeconfig or observer
     scope += ["--kubeconfig", str(kubeconfig)] if kubeconfig else ["--kube-context", CONTEXT]
     code = "from opsiq.cli.main import main; main()"
-    return [sys.executable, "-c", code, "observe", *scope, *options, "--", *run]
+    if not logs:
+        scope += ["--no-logs"]
+    argv = [sys.executable, "-c", code, "observe", *scope, *options, "--", *run]
+    note_identity(who(argv))
+    return argv
+
+
+def who(argv):
+    """The identity in the kubeconfig an observer was given. Names only, never a credential."""
+    scope = argv[: argv.index("--")] if "--" in argv else argv
+    if "--kubeconfig" not in scope:
+        return "the command's own (admin)"
+    try:
+        user = json.loads(Path(scope[scope.index("--kubeconfig") + 1]).read_text())["users"][0]["user"]
+    except (OSError, ValueError, KeyError, IndexError):
+        return "a kubeconfig written by the test"
+    if "exec" in user:
+        return "a credential plug-in"
+    parts = str(user.get("token", "")).split(".")
+    if len(parts) == 3:
+        claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+        return "serviceaccount " + claims["sub"].rsplit(":", 1)[-1]
+    return "a synthetic token" if parts[0] else "a client certificate (admin)"
+
+
+def note_identity(value):
+    log = os.environ.get("OPSIQ_E2E_IDENTITY_LOG")
+    if log:
+        test = os.environ.get("PYTEST_CURRENT_TEST", "?").rsplit(" ", 1)[0]
+        with open(log, "a") as handle:
+            handle.write(f"{test}\t{value}\n")
+
+
+def identity(options):
+    """Options giving the observer the read-only identity, unless the test chose an identity itself."""
+    if observer is None or "--kubeconfig" in options:
+        return list(options)
+    context = [] if "--kube-context" in options else ["--kube-context", "test"]
+    return ["--kubeconfig", str(observer), *context, *options]
+
+
+def observer_api():
+    """(kubeconfig, context) for tests that drive the API client directly."""
+    note_identity("direct API client: " + (who(["--kubeconfig", str(observer)]) if observer else "admin"))
+    return (str(observer), "test") if observer else (None, CONTEXT)
 
 
 def environment():

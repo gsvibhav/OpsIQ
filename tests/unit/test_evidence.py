@@ -194,8 +194,8 @@ def test_manifest_is_versioned_and_hashed(tmp_path):
     store.add(line("hello"))
     store.close()
     manifest = json.loads((store.path / "manifest.json").read_text())
-    assert manifest["schema_version"] == "1.0" and manifest["records"] == 0
+    assert manifest["schema_version"] == "1.1" and manifest["records"] == 0
     assert list(manifest["files"]) == ["logs/c0001.head.jsonl"]
     record = json.loads((store.path / "logs/c0001.head.jsonl").read_text())
-    assert record["v"] == "1.0" and record["container"]["pod"]["uid"] == "uid-1"
+    assert record["v"] == "1.1" and record["container"]["pod"]["uid"] == "uid-1"
     assert store.add(line("after close")) is False

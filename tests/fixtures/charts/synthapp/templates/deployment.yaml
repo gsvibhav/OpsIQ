@@ -13,7 +13,7 @@ spec:
       labels: { app.kubernetes.io/instance: {{ .Release.Name }} }
       annotations: { opsiq.test/revision: "{{ .Values.revisionNote }}-{{ .Values.mode }}" }
     spec:
-      terminationGracePeriodSeconds: 5
+      terminationGracePeriodSeconds: {{ .Values.grace }}
       {{- if .Values.initFail }}
       initContainers:
       - name: migrate

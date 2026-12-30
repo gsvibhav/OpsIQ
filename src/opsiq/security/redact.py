@@ -11,9 +11,10 @@ import re
 MARK = "[REDACTED]"
 
 # --- known token formats -------------------------------------------------------------
+_JWT_RUN = re.compile(r"[A-Za-z0-9_.-]+")
+_JWT_HEAD = re.compile(r"\beyJ")
 _TOKEN_FORMATS = re.compile(
-    r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*"  # JWT
-    r"|\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"  # AWS key id
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"  # AWS key id
     r"|\bgh[pousr]_[A-Za-z0-9]{20,}"
     r"|\bgithub_pat_[A-Za-z0-9_]{20,}"
     r"|\bglpat-[A-Za-z0-9_-]{16,}"
@@ -33,12 +34,21 @@ _HEADER = re.compile(
     r"(?i)(?<![A-Za-z])((?:proxy-)?authorization|x-api-key|api-key|set-cookie|cookie)(\\?[\"']?\s*[:=]\s*\\?[\"']?)"
 )
 _SCHEME = re.compile(r"(?i)\b(bearer|basic|sharedaccesssignature)(\s+)([A-Za-z0-9+/=._~-]{8,})")
-_URL_USERPASS = re.compile(r"([A-Za-z][A-Za-z0-9+.-]{0,20}://)[^\s\"'/@:]*:(?!\d{1,5}(?:[/?#\s\"']|$))[^\s\"']*@")
+# "scheme://user:" not followed by a port; the password then runs to the last "@" of the word
+_URL_USERPASS = re.compile(r"([A-Za-z][A-Za-z0-9+.-]{0,20}://)[^\s\"'/@:]*:(?!\d{1,5}(?:[/?#\s\"']|$))")
+_WORD = re.compile(r"[^\s\"']+")
 _URL_USER = re.compile(r"([A-Za-z][A-Za-z0-9+.-]{0,20}://)[^\s\"'/@]+@")
 _QUERY = re.compile(
     r"(?i)([?&;](?:sig|signature|code|key|access_token|x-amz-signature|x-amz-credential|x-amz-security-token"
     r"|x-goog-signature)=)[^&\s\"';]+"
 )
+
+# a quoted value announced in prose, and a sensitive query pair that was URL-encoded
+_PROSE = re.compile(
+    r"(?i)\b((?:password|passwd|passphrase|secret|token|api[_ -]?key)\s+(?:is|was)\s*(?::\s*)?)(\\?[\"'])"
+    r"(?!(?:expired|invalid|missing|required|empty|null|wrong|incorrect)\b)[^\"'\\]{3,200}(?=\2)"
+)
+_ENCODED = re.compile(r"(?i)((?:password|passwd|pwd|secret|token|api_?key)%3D)(?:(?!%26)[^\s&;\"'])+")
 
 # --- sensitive field names -----------------------------------------------------------
 _IDENT = re.compile(r"[A-Za-z0-9_.-]+")
@@ -79,6 +89,52 @@ _PEM_HEADER = re.compile(r"(?:^|\s)(?:Proc-Type|DEK-Info|Version|Comment|Charset
 def _looks_like_credential(value: str) -> bool:
     """Separates 'Bearer 9f8a...' from 'Bearer authentication failed'."""
     return len(value) >= 20 or any(c.isdigit() or c in "+/=" for c in value) or any(c.isupper() for c in value[1:])
+
+
+def _mask_url_passwords(text: str) -> str:
+    """One pass per word: a single expression for this backtracks quadratically."""
+    if "@" not in text:
+        return text
+
+    def one(word: re.Match[str]) -> str:
+        run = word[0]
+        last = run.rfind("@")
+        if last < 0:
+            return run
+        head = _URL_USERPASS.search(run)
+        if head is None or head.end() > last:
+            return run
+        return run[: head.end(1)] + MARK + run[last:]
+
+    return _WORD.sub(one, text)
+
+
+def _jwt_spans(text: str) -> list[tuple[int, int]]:
+    """``eyJ<4+>.<4+>.<any>``, found segment by segment so that each character is examined once."""
+    if "eyJ" not in text:
+        return []
+    found = []
+    for run in _JWT_RUN.finditer(text):
+        parts = run[0].split(".")
+        at, i = run.start(), 0
+        while i + 2 < len(parts):
+            head = _JWT_HEAD.search(text, at, at + len(parts[i]))
+            if head and at + len(parts[i]) - head.end() >= 4 and len(parts[i + 1]) >= 4:
+                end = at + len(parts[i]) + len(parts[i + 1]) + len(parts[i + 2]) + 2
+                found.append((head.start(), end))
+                at, i = end + 1, i + 3
+            else:
+                at, i = at + len(parts[i]) + 1, i + 1
+    return found
+
+
+def _mask_tokens(text: str) -> str:
+    out, done = [], 0
+    for start, end in _jwt_spans(text):
+        out += [text[done:start], MARK]
+        done = end
+    out.append(text[done:])
+    return _TOKEN_FORMATS.sub(MARK, "".join(out))
 
 
 def _closing(text: str, start: int, quote: str) -> int:
@@ -170,11 +226,13 @@ class Redactor:
         text = _SCHEME.sub(
             lambda m: m[1] + m[2] + MARK if _looks_like_credential(m[3]) else m[0], text
         )
-        text = _URL_USERPASS.sub(r"\1" + MARK + "@", text)
+        text = _mask_url_passwords(text)
         text = _URL_USER.sub(r"\1" + MARK + "@", text)
         text = _QUERY.sub(r"\1" + MARK, text)
-        text = _TOKEN_FORMATS.sub(MARK, text)
+        text = _mask_tokens(text)
         text = _DER.sub(MARK, text)
+        text = _PROSE.sub(r"\1\2" + MARK, text)
+        text = _ENCODED.sub(r"\1" + MARK, text)
         return self._named_values(text)
 
     def _named_values(self, text: str) -> str:
@@ -249,4 +307,6 @@ def _mixed(text: str) -> bool:
 
 
 def has_token_format(text: str) -> bool:
-    return bool(_TOKEN_FORMATS.search(text) or _DER.search(text))
+    return bool(_TOKEN_FORMATS.search(text) or _DER.search(text) or _jwt_spans(text))
+
+
