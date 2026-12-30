@@ -44,7 +44,10 @@ def cli() -> None:
 
 @cli.command(cls=_AfterDoubleDash, options_metavar="[OPTIONS] -- COMMAND...")
 @click.option("--fail-on-unhealthy", is_flag=True, help="Exit 3 if the command succeeds but workloads are unhealthy.")
-@click.option("--facts-only", is_flag=True, help="Do not collect application logs or free-text messages.")
+@click.option("--no-logs", is_flag=True, envvar="OPSIQ_NO_LOGS", help="Collect no application logs.")
+@click.option("--facts-only", is_flag=True, help="Collect no application logs or free-text messages.")
+@click.option("--show-excerpts", is_flag=True, envvar="OPSIQ_SHOW_EXCERPTS",
+              help="Also print log lines and probe output to the terminal (CI job logs keep them).")
 @click.option("--observe-timeout", type=click.FloatRange(0, 3600), default=180.0, show_default=True,
               help="Seconds to keep observing after a successful command.")
 @click.option("--namespace", "-n", "namespaces", multiple=True, callback=_namespaces,
@@ -61,7 +64,9 @@ def cli() -> None:
 def observe(
     ctx: click.Context,
     fail_on_unhealthy: bool,
+    no_logs: bool,
     facts_only: bool,
+    show_excerpts: bool,
     observe_timeout: float,
     namespaces: tuple[str, ...],
     selector: str,
@@ -75,7 +80,8 @@ def observe(
     defaults = ctx.obj
     options = Options(
         fail_on_unhealthy, facts_only, observe_timeout, defaults["backend"], namespaces, selector,
-        kubeconfig, kube_context, output_dir, defaults["timings"], not no_preflight, preflight_remote,
+        kubeconfig, kube_context, output_dir, defaults["timings"], not no_preflight, preflight_remote, not no_logs,
+        show_excerpts,
     )
     defaults["result"] = run(ctx.meta["command"], options)
 

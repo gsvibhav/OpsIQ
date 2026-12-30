@@ -14,6 +14,7 @@ from .models import (
     ResourceChange,
     ResourceRef,
     StateTransition,
+    WorkloadHealth,
     WorkloadStatus,
 )
 from .store import Limits, RunStore, StoreUnavailable
@@ -32,6 +33,7 @@ __all__ = [
     "ResourceChange",
     "ResourceRef",
     "StateTransition",
+    "WorkloadHealth",
     "WorkloadStatus",
     "Limits",
     "RunStore",

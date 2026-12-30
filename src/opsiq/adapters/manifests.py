@@ -15,6 +15,7 @@ from typing import Any
 import yaml
 
 from ..attribution.templates import containers_fingerprint, template_fingerprint
+from ..security import yamlsafe
 
 WORKLOADS = {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Job", "Pod"}
 MAX_FILES = 500
@@ -22,7 +23,6 @@ MAX_FILE_BYTES = 4 * 1024 * 1024
 MAX_TOTAL_BYTES = 16 * 1024 * 1024
 MAX_OBJECTS = 2000
 _SUFFIXES = (".yaml", ".yml", ".json")
-_Loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 @dataclass(frozen=True)
@@ -44,7 +44,9 @@ class ManifestError(Exception):
 def parse_documents(text: str, default_namespace: str, labels: dict[str, str] | None = None) -> list[Expected]:
     """``labels`` restricts the result the way ``kubectl apply -l`` restricts what is applied."""
     try:
-        documents = list(yaml.load_all(text, Loader=_Loader))  # noqa: S506 - safe loader
+        documents = yamlsafe.load_all(text)
+    except yamlsafe.UnsafeYaml:
+        raise ManifestError("manifests_too_complex") from None
     except (yaml.YAMLError, RecursionError, ValueError):
         raise ManifestError("manifests_unreadable") from None
     found: list[Expected] = []
@@ -76,7 +78,7 @@ def parse_documents(text: str, default_namespace: str, labels: dict[str, str] | 
                 containers_fingerprint(template["spec"]),
                 "helm.sh/hook" in (metadata.get("annotations") or {}),
             ))
-        except (KeyError, TypeError, AttributeError, ValueError):
+        except (KeyError, TypeError, AttributeError, ValueError, ArithmeticError, RecursionError):
             raise ManifestError("manifests_unreadable") from None
     return found
 
@@ -112,7 +114,10 @@ _KUSTOMIZE_PATHS = ("resources", "bases", "components", "crds", "configurations"
 
 
 def kustomization_is_local(path: str, depth: int = 0) -> bool:
-    """False if building it could fetch anything, or if that cannot be ruled out."""
+    """False if building it could fetch anything, or if that cannot be ruled out.
+
+    Raises ``ManifestError`` for YAML too complex to inspect.
+    """
     if depth > 8 or "://" in path or not os.path.isdir(path):
         return False
     for name in ("kustomization.yaml", "kustomization.yml", "Kustomization"):
@@ -122,7 +127,7 @@ def kustomization_is_local(path: str, depth: int = 0) -> bool:
     else:
         return False
     try:
-        body = yaml.load(_read(file), Loader=_Loader) or {}  # noqa: S506 - safe loader
+        body = yamlsafe.load(_read(file)) or {}
         entries = [e for key in _KUSTOMIZE_PATHS for e in body.get(key) or [] if "\n" not in str(e)]
         entries += [p["path"] for p in body.get("patches") or [] if isinstance(p, dict) and p.get("path")]
         if body.get("helmCharts") or body.get("openapi"):
@@ -134,7 +139,13 @@ def kustomization_is_local(path: str, depth: int = 0) -> bool:
                     return False
             elif not os.path.isfile(target):
                 return False
-    except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError, ManifestError, RecursionError):
+    except yamlsafe.UnsafeYaml:
+        raise ManifestError("manifests_too_complex") from None
+    except ManifestError as exc:
+        if exc.code == "manifests_too_complex":
+            raise
+        return False
+    except (OSError, ValueError, TypeError, AttributeError, yaml.YAMLError, RecursionError):
         return False
     return True
 

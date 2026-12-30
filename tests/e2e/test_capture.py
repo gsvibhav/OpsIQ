@@ -166,13 +166,13 @@ def test_previous_log_read_from_the_real_api(namespace, output):
     store = RunStore.create(output)
 
     async def main():
-        api = Api(None, cluster.CONTEXT)
+        api = Api(*cluster.observer_api())
         await api.connect()
         logs = LogCollector(api, store, lambda: "2030-01-01T00:00:00Z")
         pod = ResourceRef("Pod", namespace, pods[0]["metadata"]["name"], pods[0]["metadata"]["uid"])
         for count in (restarts - 1, restarts):
             logs.container(ContainerRef(pod, "api", count), has_log=False, running=False, failing=True,
-                           preexisting=True)
+                           preexisting=True, born=True)
         await asyncio.sleep(5)
         await logs.close()
         await api.close()

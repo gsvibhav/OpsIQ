@@ -8,18 +8,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 import aiohttp
 from kubernetes_asyncio import client, config
+from kubernetes_asyncio.config import kube_config
 
+from ..security import yamlsafe
 from .errors import ApiError, Category
 
 REFRESH_SECONDS = 60.0
 AUTH_TIMEOUT = 20.0  # credential plug-ins have no timeout of their own
 MAX_RELOADS = 20
+MAX_KUBECONFIG_BYTES = 4 * 1024 * 1024
 LOG_READ_BUFFER = 16 * 1024  # per stream; the client's default is 2 MiB
 
 
@@ -86,8 +90,20 @@ class Api:
         self.version = client.VersionApi(watch_client)
         self._tasks.append(asyncio.create_task(self._refresh()))
 
+    def _check_files(self) -> None:
+        """The library parses these files with no limits of its own, so they are checked first."""
+        listed = self._kubeconfig or kube_config.KUBE_CONFIG_DEFAULT_LOCATION
+        for path in map(os.path.expanduser, filter(None, listed.split(os.pathsep))):
+            if not os.path.exists(path):
+                continue
+            if not os.path.isfile(path) or os.path.getsize(path) > MAX_KUBECONFIG_BYTES:
+                raise yamlsafe.UnsafeYaml
+            with open(path, "rb") as handle:
+                yamlsafe.check(handle.read(MAX_KUBECONFIG_BYTES))
+
     async def _load(self) -> None:
         try:
+            self._check_files()
             self._loader = await asyncio.wait_for(
                 config.load_kube_config(
                     config_file=self._kubeconfig,

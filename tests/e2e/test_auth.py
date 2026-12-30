@@ -5,6 +5,8 @@ import json
 import subprocess
 import sys
 
+import pytest
+
 from opsiq.k8s.client import Api
 from opsiq.k8s.watch import Watcher
 
@@ -33,6 +35,7 @@ def test_the_read_only_role_is_sufficient(namespace, output, tmp_path):
     assert "RBAC" not in result.stderr
 
 
+@pytest.mark.missing_permission
 def test_without_log_permission_403_is_reported_once(namespace, output, tmp_path):
     cluster.account(namespace, skip=("pods/log",))
     result, found = observed(namespace, output, tmp_path)
@@ -41,6 +44,7 @@ def test_without_log_permission_403_is_reported_once(namespace, output, tmp_path
     assert found.of("StateTransition")
 
 
+@pytest.mark.missing_permission
 def test_without_job_permission_the_rest_is_observed(namespace, output, tmp_path):
     cluster.account(namespace, skip=("jobs",))
     result, found = observed(namespace, output, tmp_path)
@@ -69,7 +73,7 @@ def test_real_410_from_an_expired_resource_version(namespace):
     gaps, seen = [], []
 
     async def main():
-        api = Api(None, cluster.CONTEXT)
+        api = Api(*cluster.observer_api())
         await api.connect()
         watcher = Watcher(api, "Pod", namespace, api.core.list_namespaced_pod, None,
                           lambda *args: seen.append(args), lambda *args, **kw: gaps.append(args),

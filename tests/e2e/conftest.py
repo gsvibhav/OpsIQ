@@ -28,11 +28,28 @@ def dev_cluster_only():
 
 
 @pytest.fixture
-def namespace():
+def namespace(tmp_path, request):
     name = f"m3-{secrets.token_hex(4)}"
     cluster.kubectl("create", "namespace", name)
+    if cluster.READONLY:
+        cluster.observer = cluster.read_only(name, tmp_path)
     yield name
+    cluster.observer = None
     cluster.kubectl("delete", "namespace", name, "--wait=false", check=False)
+
+
+@pytest.fixture(autouse=True)
+def nothing_forbidden(tmp_path, request):
+    """Under the read-only Role no test may lack a permission, unless removing one is its subject."""
+    yield
+    if not cluster.READONLY or request.node.get_closest_marker("missing_permission"):
+        return
+    denied = [
+        (str(path.relative_to(tmp_path)), gap["source"])
+        for path in tmp_path.rglob("run-*/manifest.json")
+        for gap in json.loads(path.read_text())["gaps"] if gap["reason"] == "Forbidden"
+    ]
+    assert not denied, f"the shipped Role was not enough: {denied}"
 
 
 @pytest.fixture

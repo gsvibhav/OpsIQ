@@ -16,6 +16,7 @@ from typing import Any
 _IGNORED_LABELS = {"pod-template-hash", "controller-revision-hash", "pod-template-generation", "controller-uid",
                    "job-name"}
 _IGNORED_PREFIXES = ("batch.kubernetes.io/", "kubectl.kubernetes.io/", "deployment.kubernetes.io/", "checksum/")
+MAX_SERIALISED = 4 * 1024 * 1024  # characters of one template
 _QUANTITY = re.compile(r"([+-]?[0-9.]+(?:[eE][+-]?\d+)?)(n|u|m|k|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei)?")
 _SCALE = {
     "n": Decimal("1e-9"), "u": Decimal("1e-6"), "m": Decimal("1e-3"), "k": Decimal(10**3), "M": Decimal(10**6),
@@ -30,7 +31,7 @@ def _quantity(value: object) -> str:
     if match:
         try:
             return str((Decimal(match[1]) * _SCALE.get(match[2] or "", Decimal(1))).normalize())
-        except (InvalidOperation, ValueError):
+        except (ArithmeticError, InvalidOperation, ValueError):
             return text
     return text
 
@@ -76,7 +77,13 @@ def _kept(mapping: dict[str, Any] | None) -> dict[str, str]:
 
 
 def _digest(value: object) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+    digest, size = hashlib.sha256(), 0
+    for chunk in json.JSONEncoder(sort_keys=True, default=str).iterencode(value):
+        size += len(chunk)
+        if size > MAX_SERIALISED:
+            raise ValueError("template too large")
+        digest.update(chunk.encode())
+    return digest.hexdigest()
 
 
 def containers_fingerprint(spec: dict[str, Any]) -> str:

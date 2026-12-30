@@ -31,6 +31,7 @@ packages = ["src/opsiq"]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
 addopts = "-q"
+markers = ["missing_permission: the test removes a permission on purpose"]
 
 [tool.ruff]
 line-length = 120

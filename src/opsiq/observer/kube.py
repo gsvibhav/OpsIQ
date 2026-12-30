@@ -1,7 +1,8 @@
 """Observer backend: works out what the command deploys, watches it and records it.
 
 Scope comes from the command (or the user's override), attribution from
-``attribution.engine``. Only attributed resources are stored. Health is not yet judged.
+``attribution.engine``. Only attributed resources are stored. ``health`` judges them
+and ``report`` explains what was stored.
 """
 
 from __future__ import annotations
@@ -33,12 +34,15 @@ from ..evidence import (
     ResourceRef,
     RunStore,
     StoreUnavailable,
+    WorkloadHealth,
     WorkloadStatus,
 )
+from ..health.evaluate import Tracker, Verdict
 from ..k8s.client import Api
 from ..k8s.errors import ApiError, Category
 from ..k8s.logs import LogCollector
 from ..k8s.watch import Watcher, read_json
+from ..report.build import build_report
 from ..security import sanitize_text
 from . import convert
 from .memory import watch_memory
@@ -47,7 +51,11 @@ from .target import TargetError, resolve
 
 DEFAULT_OUTPUT = "~/.opsiq/runs"
 START_WAIT = 2.4  # inside the wrapper's start-up budget
-SETTLE = 8.0  # minimum observation after the command ends
+SETTLE = 8.0  # minimum observation after a failed command, for rollback evidence
+HEALTHY_SETTLE = 3.0  # minimum after a successful one, for late events
+_WORKLOAD_KINDS = {"Deployment", "StatefulSet", "DaemonSet", "Job", "Pod", "ReplicaSet"}
+_INCOMPLETE = {"auth_failed", "forbidden", "cluster_unreachable", "memory_limit", "namespace_limit",
+               "manifests_too_complex"}
 EVENT_BUFFER = 500
 MAX_KNOWN = 5000
 EVENT_SKEW = 5.0
@@ -81,8 +89,16 @@ class _State:
     verdict: Assessment = Assessment(Confidence.UNATTRIBUTED, "NoLink")
     fingerprint: tuple[object, ...] = ()
     terminating: bool = False
-    unready: bool = False
+    born: bool = False  # appeared after observation began
     deleted: bool = False
+
+
+@dataclass(frozen=True)
+class _Judged:
+    state: _State
+    attempted: Verdict
+    current: Verdict
+    rolled_back: bool
 
 
 def _labels(selector: str) -> dict[str, str] | None:
@@ -106,6 +122,11 @@ class KubeObservation:
         self.engine: Engine | None = None
         self.command: Command | None = None
         self.notes: list[str] = []
+        self._unread: set[tuple[str, str, int]] = set()  # logs not requested
+        self._include_logs = False
+        self._show_excerpts = False
+        self._refused: set[str] = set()  # namespaces where a watch was forbidden
+        self._rendered_in: set[str] = set()  # namespaces the rendered objects are in
         self.watchers: list[Watcher] = []
         self._tasks: list[asyncio.Task[Any]] = []
         self._preflight: asyncio.Task[None] | None = None
@@ -122,6 +143,7 @@ class KubeObservation:
         self._early: deque[tuple[str, KubeEvent]] = deque(maxlen=EVENT_BUFFER)
         self._event_counts: dict[str, int] = {}
         self._facts_only = False
+        self.health = Tracker()
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self, spec: ObservationSpec) -> None:
@@ -190,10 +212,14 @@ class KubeObservation:
             if command.kustomize:
                 if not spec.preflight:
                     skipped = "preflight_disabled"
-                elif not spec.preflight_remote and not kustomization_is_local(command.kustomize):
-                    skipped = "preflight_remote"
                 else:
-                    preflight = [command.executable, "kustomize", command.kustomize]
+                    try:
+                        if spec.preflight_remote or kustomization_is_local(command.kustomize):
+                            preflight = [command.executable, "kustomize", command.kustomize]
+                        else:
+                            skipped = "preflight_remote"
+                    except ManifestError as exc:
+                        skipped = exc.code
                 if skipped and not by_selector:
                     self.notes += [skipped, "no_workloads"]
                     return
@@ -222,11 +248,13 @@ class KubeObservation:
         self._namespaces = intended[:MAX_NAMESPACES]
         self._selector = spec.selector if by_selector else ""
         self._facts_only = spec.facts_only
+        self._include_logs = spec.include_logs and not spec.facts_only
+        self._show_excerpts = spec.show_excerpts
         self.engine = Engine(intent)
 
         base = Path(os.path.expanduser(spec.output_dir or DEFAULT_OUTPUT))
         try:
-            self.store = RunStore.create(base, facts_only=spec.facts_only)
+            self.store = RunStore.create(base, facts_only=spec.facts_only, include_logs=self._include_logs)
         except StoreUnavailable:
             self.notes.append("output_unavailable")
             return
@@ -234,6 +262,8 @@ class KubeObservation:
         if skipped:
             self.notes.append(skipped)
             self._gap("preflight", "".join(p.title() for p in skipped.split("_")), status=EvidenceStatus.UNAVAILABLE)
+        if "manifests_too_complex" in self.notes and skipped != "manifests_too_complex":
+            self._gap("preflight", "ManifestsTooComplex", status=EvidenceStatus.UNAVAILABLE)
         if command:
             self._add_safely(lambda: DeploymentIntent(
                 command.tool, command.verb, tuple(self._namespaces), now(), command.release))
@@ -273,7 +303,7 @@ class KubeObservation:
             return
         self.api = api
         assert self.store
-        if not self._facts_only:
+        if self._include_logs:
             self.logs = LogCollector(api, self.store, now)
         watch_memory(self._memory_pressure_threadsafe(asyncio.get_running_loop()))
         self._connected.set()
@@ -313,13 +343,15 @@ class KubeObservation:
         except PreflightFailed as exc:
             self._preflight_failed(exc.code)
             return
-        except ManifestError:
-            self._preflight_failed("preflight_failed")
+        except ManifestError as exc:
+            complex_yaml = exc.code == "manifests_too_complex"
+            self._preflight_failed(exc.code if complex_yaml else "preflight_failed")
             return
         except Exception:  # noqa: BLE001 - a traceback could quote rendered values
             self._preflight_failed("preflight_failed")
             return
         self.engine.intent.rendered(objects)
+        self._rendered_in = {e.namespace for e in objects}
         for extra in dict.fromkeys(e.namespace for e in objects):
             allowed = not self._allowed or extra in self._allowed
             if extra not in self._namespaces and allowed and len(self._namespaces) < MAX_NAMESPACES:
@@ -347,21 +379,28 @@ class KubeObservation:
     async def command_finished(self, exit_code: int) -> None:
         self._exit_code = exit_code
         if self.engine:
-            self.engine.command_failed = exit_code != 0
+            self.engine.command_failed = self.health.command_failed = exit_code != 0
+            self.health.tick()
             self._evaluate_all()
 
     async def finish(self, budget: float) -> Summary:
         if self.store is None:
             return Summary(Health.UNKNOWN, tuple(self.notes))
         started = time.monotonic()
-        deadline = started + max(0.0, budget - 1.5)  # leave time to write and close
-        settle = started + min(SETTLE, max(0.0, budget - 2.0))
+        deadline = started + max(0.0, budget - 2.0)  # leave time to write, close and report
+        cap = max(0.0, budget - 2.5)
+        settle = started + min(SETTLE if self._exit_code else HEALTHY_SETTLE, cap)
+        unattributed_until = started + min(SETTLE, cap)  # objects can be slow to appear
         while time.monotonic() < deadline:
-            if time.monotonic() >= settle and not self._still_changing():
+            self.health.tick()
+            if time.monotonic() >= settle and self._done(time.monotonic() >= unattributed_until):
                 break
             await asyncio.sleep(0.2)
+        self.health.tick()
         self._evaluate_all()
         counts = self._counts()
+        self._note_refusals()
+        health = self._record_health()
         if self._exit_code and any(counts):
             self.notes.append("cause_unconfirmed")
             if not any(s.recorded and s.verdict.causal is Confidence.PROBABLE for s in self._states.values()):
@@ -371,20 +410,39 @@ class KubeObservation:
             self.notes.append("ambiguous_attribution")
         if not any(counts):
             self.notes.append("nothing_attributed")
-        self.notes.append("health_not_evaluated")
         gaps = self.store.gaps
+        # a refused log read is one permission, whichever pod met it first; health does not depend on logs
+        if "forbidden" not in self.notes and any(
+                g.source == "logs" and g.reason == Category.FORBIDDEN.value for g in gaps):
+            self.notes.append("forbidden")
         # containers still running at the end are expected, and do not merit a warning of their own
-        if any(g.source == "logs" and g.reason not in ("ObservationEnded", "LogAvailabilityUnknown") for g in gaps):
+        time_bound = ("OutsideTimeWindow", "TimeBoundaryUnverified", "MissingTimestamp")
+        ordinary = ("ObservationEnded", "LogAvailabilityUnknown", "LogsDisabled", *time_bound)
+        if any(g.source == "logs" and g.reason not in ordinary and self._ours(g.resource) for g in gaps):
             self.notes.append("log_gaps")
+        if any(g.source == "logs" and g.reason in time_bound and self._ours(g.resource) for g in gaps):
+            self.notes.append("log_time_unverified")
+        if any(g.reason == "LogsDisabled" and self._ours(g.resource) for g in gaps):
+            self.notes.append("logs_not_collected")
         if self.logs and self.logs.still_running:
             self.notes.append("still_running")
         if self.logs and self.logs.unknown:
             self.notes.append("log_availability_unknown")
         if any(g.source not in ("logs", "preflight") for g in gaps):
             self.notes.append("observation_gaps")
-        if not self.store.close() or self.store.degraded:
+        closed = self.store.close()
+        report: tuple[str, ...] = ()
+        if closed:
+            try:
+                left = max(0.5, budget - (time.monotonic() - started))
+                report = await asyncio.wait_for(asyncio.to_thread(
+                    build_report, self.store, self._exit_code, health.value,
+                    tuple(dict.fromkeys(self.notes)), self._show_excerpts), left)
+            except Exception:  # noqa: BLE001 - the evidence stands without a report
+                self.notes.append("report_failed")
+        if not closed or self.store.degraded:
             self.notes.append("output_degraded")
-        return Summary(Health.UNKNOWN, tuple(dict.fromkeys(self.notes)), len(gaps), counts)
+        return Summary(health, tuple(dict.fromkeys(self.notes)), len(gaps), counts, report)
 
     def _counts(self) -> tuple[int, int, int]:
         """Attributed top-level workloads by confidence."""
@@ -396,6 +454,86 @@ class KubeObservation:
         ]
         return (found.count(Confidence.MATCHED), found.count(Confidence.PROBABLE), found.count(Confidence.AMBIGUOUS))
 
+    def _ours(self, resource: ResourceRef | None) -> bool:
+        """False for a pod that turned out to belong to the previous revision."""
+        if not (self.engine and resource and resource.uid in self.engine.nodes):
+            return True
+        return self.engine.verdict(resource.uid)[0] is not Confidence.UNATTRIBUTED
+
+    # ------------------------------------------------------------------ health
+    def _judged(self) -> list[_Judged]:
+        """Every attributed top-level workload, as attempted and as it is now."""
+        engine = self.engine
+        if not engine:
+            return []
+        found = []
+        for uid, state in self._states.items():
+            node = engine.nodes.get(uid)
+            if not (node and state.recorded and engine.root(node) is node):
+                continue
+            pods = [u for u in (uid, *engine.descendants(uid))
+                    if (child := engine.nodes.get(u)) and child.kind == "Pod"]
+            attempted_pods = [u for u in pods if not engine.nodes[u].preexisting
+                              and engine.verdict(u)[0] is not Confidence.UNATTRIBUTED]
+            current = self.health.current(uid, pods)
+            rolled_back = engine.rolled_back(uid)
+            attempted = current
+            if rolled_back or current.reason == "Removed":
+                past = self.health.past_failure(attempted_pods)
+                attempted = (Verdict(Health.UNHEALTHY, past, True) if past
+                             else Verdict(Health.UNKNOWN, "RolledBack" if rolled_back else "Removed"))
+            found.append(_Judged(state, attempted, current, rolled_back))
+        return found
+
+    def _missing(self) -> bool:
+        """Something the command was to create has not been seen."""
+        intent = self.engine.intent if self.engine else None
+        if not intent or not intent.objects:
+            return False
+        seen = {(s.ref.kind, s.ref.namespace, s.ref.name) for s in self._states.values() if s.recorded}
+        return any(key[0] in _WORKLOAD_KINDS and not expected.hook and key not in seen
+                   for key, expected in intent.objects.items())
+
+    def _done(self, waited: bool) -> bool:
+        """Whether waiting longer could not change what is reported."""
+        if self.watchers and all(w.stopped for w in self.watchers):
+            return True
+        if self._still_changing():
+            return False
+        judged = self._judged()
+        if not judged:
+            return waited
+        if self._exit_code:
+            return True
+        return not self._missing() and all(
+            j.current.conclusive or j.current.reason in ("Removed", "NotObserved") for j in judged)
+
+    def _note_refusals(self) -> None:
+        """A refused watch makes the evidence incomplete, unless nothing of the command's could be there.
+
+        ``apply -k`` watches the context's namespace before rendering shows where the objects go.
+        If they all go elsewhere, the refusal stays a recorded gap and decides nothing.
+        """
+        refused = self._refused
+        if self.command and self.command.tool == "kubectl" and self.command.kustomize and self._rendered_in:
+            refused = refused & self._rendered_in
+        if refused and "forbidden" not in self.notes:
+            self.notes.append("forbidden")
+
+    def _record_health(self) -> Health:
+        judged = self._judged()
+        for item in judged:
+            self._add(WorkloadHealth(item.state.ref, now(), item.attempted.health.value, item.attempted.reason,
+                                     item.current.health.value, item.current.reason, item.rolled_back,
+                                     item.state.verdict.confidence))
+        ours = [j for j in judged if j.state.verdict.confidence in (Confidence.MATCHED, Confidence.PROBABLE)]
+        if any(j.attempted.health is Health.UNHEALTHY for j in ours):
+            return Health.UNHEALTHY
+        complete = ours and len(ours) == len(judged) and not self._missing() and not _INCOMPLETE & set(self.notes)
+        if complete and all(j.attempted.health is Health.HEALTHY for j in ours):
+            return Health.HEALTHY
+        return Health.UNKNOWN
+
     def _still_changing(self) -> bool:
         if self._preflight and not self._preflight.done():
             return True
@@ -403,10 +541,8 @@ class KubeObservation:
             return any(not t.done() for t in self._tasks)
         if all(w.stopped for w in self.watchers):
             return False
-        mine = [s for s in self._states.values() if s.recorded and not s.deleted]
-        terminating = any(s.terminating for s in mine)
-        unready = self._exit_code == 0 and any(s.unready for s in mine)
-        return terminating or unready or bool(self.logs and self.logs.busy)
+        terminating = any(s.terminating for s in self._states.values() if s.recorded and not s.deleted)
+        return terminating or bool(self.logs and self.logs.busy)
 
     async def _close(self) -> None:
         if self.logs:
@@ -443,7 +579,7 @@ class KubeObservation:
     def _watch_gap(self, source: str, reason: str, kind: str, namespace: str, *, unavailable: bool = False,
                    **kwargs: Any) -> None:
         if reason == Category.FORBIDDEN.value:
-            self.notes.append("forbidden")
+            self._refused.add(namespace)  # judged when observation ends, once the targets are known
         elif reason == Category.UNAUTHORIZED.value:
             self.notes.append("auth_failed")
         elif reason == Category.CONNECTION.value and self._listing_initial:
@@ -476,6 +612,7 @@ class KubeObservation:
         uid = metadata.get("uid") or f"{kind}/{namespace}/{metadata['name']}"
         if change == "DELETED":
             self.engine.deleted(uid)
+            self.health.deleted(uid)
             state = self._states.get(uid)
             if state:
                 state.deleted = True
@@ -496,7 +633,8 @@ class KubeObservation:
         state = self._states.get(uid)
         if state is None:
             ref = convert.reference(kind, namespace, item)
-            state = self._states[uid] = _State(ref, convert.owners(namespace, item), now())
+            state = self._states[uid] = _State(ref, convert.owners(namespace, item), now(), born=change == "ADDED")
+        self.health.observe(kind, uid, item, node.preexisting)
         record = convert.workload(kind, namespace, item, now())
         fingerprint = (record.phase, record.generation, record.observed_generation, record.desired, record.ready,
                        record.updated, record.available, record.failed, record.conditions)
@@ -505,13 +643,11 @@ class KubeObservation:
             state.status = record
             state.pending.append(record)
         if kind == "Pod":
-            self._pod(state, namespace, uid, item, record.phase, node.preexisting)
+            self._pod(state, namespace, uid, item, node.preexisting)
         for affected in (uid, *self.engine.descendants(uid)):
             self._evaluate(affected)
 
-    def _pod(self, state: _State, namespace: str, uid: str, item: dict[str, Any], phase: str | None,
-             preexisting: bool) -> None:
-        unready = False
+    def _pod(self, state: _State, namespace: str, uid: str, item: dict[str, Any], preexisting: bool) -> None:
         containers = []
         for ref, status in convert.containers(item, namespace, preexisting):
             name, detail = convert.state_of(status)
@@ -519,7 +655,6 @@ class KubeObservation:
             ready = bool(status.get("ready"))
             failed = name == "terminated" and detail.get("exitCode") != 0
             failing = failed or ref.restart_count > 0 or (name == "running" and not ready and not preexisting)
-            unready = unready or (not ready and not ref.init and phase != "Succeeded")
 
             key = (uid, ref.container)
             current = (name, detail.get("reason"), detail.get("exitCode"), ref.restart_count, ready)
@@ -534,11 +669,10 @@ class KubeObservation:
                 state.pending.append(convert.transition(ref, name, detail, ready, now()))
             containers.append((ref, {
                 "has_log": name in ("running", "terminated") or last_name == "terminated",
-                "running": name == "running", "failing": failing, "preexisting": preexisting,
+                "running": name == "running", "failing": failing, "preexisting": preexisting, "born": state.born,
             }))
         state.containers = containers
         state.terminating = bool(item["metadata"].get("deletionTimestamp"))
-        state.unready = unready or phase == "Pending"
 
     def _evaluate_all(self) -> None:
         for uid in list(self._states):
@@ -570,6 +704,13 @@ class KubeObservation:
         if attributed and self.logs and not state.deleted:
             for ref, flags in state.containers:
                 self.logs.container(ref, **flags)
+        elif attributed and not self._include_logs and not state.deleted:
+            for ref, flags in state.containers:
+                key = (uid, ref.container, ref.restart_count)
+                if flags["has_log"] and key not in self._unread:  # say which logs exist and were left alone
+                    self._unread.add(key)
+                    self.store.add_gap(Gap("logs", EvidenceStatus.UNAVAILABLE, "LogsDisabled",
+                                           resource=ref.pod, container=ref.container))
 
     def _event(self, namespace: str, change: str, item: dict[str, Any]) -> None:
         if change == "DELETED":
@@ -585,6 +726,7 @@ class KubeObservation:
         if not uid:
             return
         count = convert.number(series.get("count")) or convert.number(item.get("count")) or 1
+        self.health.event(uid, convert.code(item.get("reason"), "Other") or "Other", count)
         event_uid = item["metadata"]["uid"]
         if self._event_counts.get(event_uid) == count or len(self._event_counts) >= MAX_KNOWN:
             return

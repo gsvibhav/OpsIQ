@@ -1,0 +1,28 @@
+# Synthetic workload: kubectl accepts it and exits 0, the application then crashes.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: orders }
+  template:
+    metadata:
+      labels: { app: orders }
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+      - name: orders
+        image: busybox:1.36
+        command: ["sh", "-c"]
+        args:
+        - |
+          echo "INFO orders starting"
+          sleep 3
+          echo "ERROR System.InvalidOperationException: synthetic queue 'orders-v2' does not exist"
+          echo "   at Synthetic.Orders.Consumer.Start()"
+          exit 1
+        resources:
+          requests: { cpu: 5m, memory: 8Mi }
+          limits: { memory: 32Mi }

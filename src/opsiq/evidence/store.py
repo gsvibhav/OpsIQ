@@ -28,12 +28,15 @@ from .models import (
     LogLine,
     ResourceChange,
     StateTransition,
+    WorkloadHealth,
     WorkloadStatus,
     to_dict,
 )
 
-Record = LogLine | StateTransition | KubeEvent | WorkloadStatus | ResourceChange | DeploymentIntent | Attribution
-_RECORDS = (LogLine, StateTransition, KubeEvent, WorkloadStatus, ResourceChange, DeploymentIntent, Attribution)
+Record = (LogLine | StateTransition | KubeEvent | WorkloadStatus | ResourceChange | DeploymentIntent | Attribution
+          | WorkloadHealth)
+_RECORDS = (LogLine, StateTransition, KubeEvent, WorkloadStatus, ResourceChange, DeploymentIntent, Attribution,
+            WorkloadHealth)
 
 
 class StoreUnavailable(RuntimeError):
@@ -69,10 +72,11 @@ class _ContainerLog:
 
 
 class RunStore:
-    def __init__(self, path: Path, limits: Limits, facts_only: bool) -> None:
+    def __init__(self, path: Path, limits: Limits, facts_only: bool, include_logs: bool = True) -> None:
         self.path = path
         self.limits = limits
         self.facts_only = facts_only
+        self.include_logs = include_logs and not facts_only
         self.degraded = False
         self.closed = False
         self._bytes = 0  # logs and records
@@ -83,7 +87,9 @@ class RunStore:
         self._records = 0
 
     @classmethod
-    def create(cls, base: Path, *, facts_only: bool = False, limits: Limits | None = None) -> RunStore:
+    def create(
+        cls, base: Path, *, facts_only: bool = False, include_logs: bool = True, limits: Limits | None = None
+    ) -> RunStore:
         try:
             base = Path(base)
             if base.is_symlink():
@@ -99,7 +105,7 @@ class RunStore:
             os.chmod(run / "logs", 0o700)
         except OSError as exc:
             raise StoreUnavailable(f"cannot create run directory ({type(exc).__name__})") from None
-        return cls(run, limits or Limits(), facts_only)
+        return cls(run, limits or Limits(), facts_only, include_logs)
 
     @property
     def gaps(self) -> list[Gap]:
@@ -145,6 +151,15 @@ class RunStore:
             if self._append(self.path / "gaps.jsonl", data):  # early copy, survives a crash
                 self._gap_bytes += len(data)
 
+    def write_report(self, name: str, text: str) -> bool:
+        """A file derived from the evidence, written once, after ``close``."""
+        try:
+            _write_new(self.path / name, text.encode("utf-8", "replace"))
+            return True
+        except OSError:
+            self.degraded = True
+            return False
+
     def close(self) -> bool:
         """Write the manifest. Returns False if it could not be written."""
         if self.closed:
@@ -158,7 +173,8 @@ class RunStore:
             manifest = {
                 "schema_version": SCHEMA_VERSION,
                 "facts_only": self.facts_only,
-                "log_completeness": "not_collected" if self.facts_only else "not_guaranteed",
+                "logs_collected": self.include_logs,
+                "log_completeness": "not_guaranteed" if self.include_logs else "not_collected",
                 "degraded": self.degraded,
                 "records": self._records,
                 "gap_overflow": self._gap_overflow,
@@ -175,7 +191,7 @@ class RunStore:
 
     # ------------------------------------------------------------------ internals
     def _add_log(self, record: LogLine) -> bool:
-        if self.facts_only:
+        if not self.include_logs:
             return False
         ref = record.container
         key = (ref.pod.namespace, ref.pod.uid or ref.pod.name, ref.container, ref.restart_count, record.previous)

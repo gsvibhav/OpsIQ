@@ -53,9 +53,9 @@ def test_150_containers(namespace, output):
     assert len([r for r in found.of("ResourceChange") if r["resource"]["kind"] == "Pod"]) >= 30
 
 
-def test_log_flood_and_long_lines(namespace, output):
-    flood = ('line=$(head -c 900 /dev/zero | tr "\\0" x); big=$(head -c 100000 /dev/zero | tr "\\0" y); '
-             'echo "INFO start"; echo "$big"; echo "password=CANARYFLOOD123"; while true; do echo "INFO $line"; done')
+def test_log_flood(namespace, output):
+    flood = ('line=$(head -c 900 /dev/zero | tr "\\0" x); '
+             'echo "INFO start"; echo "password=CANARYFLOOD123"; while true; do echo "INFO $line"; done')
     noisy = cluster.container("c", flood, resources={"limits": {"cpu": "500m", "memory": "64Mi"}})
     path = manifest_file(output, cluster.deployment(namespace, "flood", [noisy], replicas=8))
     code, stderr, peak = sampled(namespace, output, f"KUBECTL apply -f {path}; sleep 60; exit 1")
@@ -65,7 +65,7 @@ def test_log_flood_and_long_lines(namespace, output):
     print(f"\nflood: {len(found.logs)} streams, {size:.1f} MiB stored, peak observer RSS {peak:.0f} MiB, "
           f"gaps {[(g['reason'], g['count']) for g in found.manifest['gaps']][:12]}")
     assert len(found.logs) == 8 and peak < 300 and size < 50
-    assert found.gaps("OldLinesDiscarded") and found.gaps("OversizedLines")
+    assert found.gaps("OldLinesDiscarded")  # oversized lines end collection: see test_security_review
     assert b"CANARYFLOOD" not in found.everything()
     # Not asserted: that every log begins at its first line. A writer this fast rotates the node's log within
     # seconds, so the beginning can be gone before anyone can ask for it.

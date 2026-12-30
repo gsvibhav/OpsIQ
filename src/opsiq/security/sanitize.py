@@ -19,24 +19,35 @@ _TIMESTAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:
 class LineSanitizer:
     """Sanitise the lines of ONE stream, in order.
 
-    After any internal failure the stream is quarantined: every later line is
-    dropped, because multi-line redaction state can no longer be trusted.
+    Redaction depends on what came before: a value announced for the next line, a
+    YAML block, a private key. So once anything may have gone unseen (an oversized
+    line, a lost connection, a partial line), or redaction itself fails, every
+    later line is withheld. Nothing about the text that follows can show what was
+    missed, so there is no recovery.
     """
 
     def __init__(self) -> None:
         self._redactor = Redactor()
         self.failed = False
+        self.lost = False
         self.dropped = 0
+        self.quarantined = 0
+
+    def lose_context(self) -> None:
+        self.lost = True
 
     def line(self, raw: str) -> SafeText | None:
         if self.failed or len(raw) > MAX_LINE_BYTES:
             self.dropped += 1
+            self.lose_context()
+            return None
+        if self.lost:
+            self.quarantined += 1
             return None
         try:
             stamp = _TIMESTAMP.match(raw)
             prefix = stamp[0] if stamp else ""  # added by the kubelet, not by the application
-            body = strip_controls(raw[len(prefix) :])
-            body = neutralize(self._redactor.line(body))
+            body = neutralize(self._redactor.line(strip_controls(raw[len(prefix) :])))
             if len(body) > MAX_LINE_CHARS:
                 body = body[:MAX_LINE_CHARS] + " [truncated]"
             return _make(prefix + body)
@@ -65,6 +76,18 @@ class StreamSanitizer:
         return self._lines.failed
 
     @property
+    def quarantined(self) -> int:
+        return self._lines.quarantined
+
+    def lose_context(self) -> None:
+        """Text belonging here was not, or may not have been, seen."""
+        self._lines.lose_context()
+
+    @property
+    def lost(self) -> bool:
+        return self._lines.lost
+
+    @property
     def dropped(self) -> int:
         return self._lines.dropped + self.oversized
 
@@ -79,6 +102,7 @@ class StreamSanitizer:
                     self._buffer.clear()
                     self._skipping = True
                     self.oversized += 1
+                    self.lose_context()
                 else:
                     self._buffer += piece
             if end < 0:
@@ -90,8 +114,14 @@ class StreamSanitizer:
             start = end + 1
 
     def finish(self, *, interrupted: bool = False) -> list[SafeText]:
-        """End of stream. A partial line from a broken connection is discarded."""
+        """End of stream. A partial line from a broken connection is discarded.
+
+        A caller that reads the same stream again (``accept`` given) decides for
+        itself whether anything was lost; otherwise a discarded part counts as lost.
+        """
         out: list[SafeText] = []
+        if interrupted and self._buffer and not self._accept:
+            self.lose_context()
         if interrupted or self._skipping:
             self._buffer.clear()
             self._skipping = False

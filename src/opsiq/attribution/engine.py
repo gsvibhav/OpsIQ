@@ -179,6 +179,11 @@ class Engine:
         back = root.removed or (root.preexisting and len(root.templates) > 1 and root.current == root.templates[0])
         return failing, back and not root.hook
 
+    def rolled_back(self, uid: str) -> bool:
+        """Whether this workload's change was seen to be undone."""
+        node = self.nodes.get(uid)
+        return node is not None and self._corroboration(node)[1]
+
     def assess(self, uid: str) -> Assessment:
         confidence, reason = self._identified(uid)
         node = self.nodes.get(uid)
@@ -278,7 +283,8 @@ class Engine:
                 if intent.objects is not None and intent.templates_reliable and not node.preexisting:
                     return Confidence.AMBIGUOUS, "NotInManifest"
                 return Confidence.PROBABLE, "ReleaseMetadata"
-            if helm and node.hook and not node.preexisting and node.instance == intent.release:
+            if (helm and node.hook and not node.preexisting and node.instance == intent.release
+                    and node.namespace == intent.release_namespace):
                 return Confidence.PROBABLE, "HookMetadata"
             return floor
 

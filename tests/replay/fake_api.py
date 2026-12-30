@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import json
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs
 
 from aiohttp import web
@@ -14,8 +14,8 @@ from aiohttp import web
 RESOURCES = ("pods", "events", "deployments", "replicasets", "statefulsets", "daemonsets", "jobs")
 
 
-def stamp(index=0):
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + f"{index:09d}Z"
+def stamp(index=0, *, ahead=0):
+    return (datetime.now(timezone.utc) + timedelta(seconds=ahead)).strftime("%Y-%m-%dT%H:%M:%S.") + f"{index:09d}Z"
 
 
 def pod(name, containers=("app",), *, restarts=0, state=None, namespace="ns", last=None):

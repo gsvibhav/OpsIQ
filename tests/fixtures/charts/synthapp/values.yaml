@@ -5,3 +5,4 @@ replicas: 1
 initFail: false
 sidecar: false
 revisionNote: v1
+grace: 5

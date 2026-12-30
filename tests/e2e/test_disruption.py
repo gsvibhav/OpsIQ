@@ -19,8 +19,24 @@ def ticker(namespace, output, replicas=1):
 
 
 def restart_apiserver():
-    subprocess.run(["minikube", "ssh", "-p", cluster.CONTEXT, "--",
-                    "docker kill $(docker ps -qf name=k8s_kube-apiserver)"], check=True, capture_output=True)
+    """Kill the API server, then restart the kubelet so that it brings it back at once.
+
+    The kubelet delays each further restart of a killed container by longer (up to
+    minutes), which made this test depend on what had run before it.
+    """
+    node("docker kill $(docker ps -qf name=k8s_kube-apiserver) && sudo systemctl restart kubelet")
+
+
+def until(condition, seconds, what):
+    end = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < end, f"timed out waiting for {what}"
+        time.sleep(1)
+
+
+def api_ready():
+    command = ["kubectl", "--context", cluster.CONTEXT, "get", "--raw", "/readyz", "--request-timeout=3s"]
+    return subprocess.run(command, capture_output=True).returncode == 0
 
 
 def node(script):
@@ -44,11 +60,21 @@ def exists(pid):
 
 
 def test_logs_and_watches_survive_an_api_server_restart(namespace, output):
-    start = cluster.command(namespace, output, cluster.shell(ticker(namespace, output) + "; sleep 75; exit 1"))
+    recovered = output.parent / "recovered"  # the command ends a while after the API server is back
+    wait = f"while [ ! -f '{recovered}' ]; do sleep 1; done; sleep 25; exit 1"
+    start = cluster.command(namespace, output, cluster.shell(ticker(namespace, output) + "; " + wait))
     process = subprocess.Popen(start, env=cluster.environment(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True)
-    time.sleep(15)
-    restart_apiserver()
+    def delivering():
+        return any("tick 5" in path.read_text() for path in output.glob("run-*/logs/*.jsonl"))
+
+    try:
+        until(delivering, 90, "the log stream")  # an interruption can only be seen in an open stream
+        restart_apiserver()
+        time.sleep(3)
+        until(api_ready, 180, "the API server")
+    finally:
+        recovered.touch()
     _, stderr = process.communicate(timeout=200)
     assert process.returncode == 1, stderr
     found = cluster.Evidence(output)
